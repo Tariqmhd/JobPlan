@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0" />
+<title>Job Plan</title>
+
+<!-- PWA / iOS home-screen setup -->
+<link rel="manifest" href="./manifest.json" />
+<meta name="theme-color" content="#0B2E4A" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Job Plan" />
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+<link rel="icon" href="./icons/icon-192.png" />
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; background: #F3F5F7; }
+  #root { min-height: 100vh; }
+  /* Respect the iPhone notch / home indicator when installed full-screen */
+  body { padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); box-sizing: border-box; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useMemo, useRef } = React;
+
+/* ---------------------------------------------------------
+   Design tokens
+--------------------------------------------------------- */
+const COLORS = {
+  ink: "#132430",
+  navy: "#0B2E4A",
+  paper: "#F3F5F7",
+  card: "#FFFFFF",
+  line: "#D9DEE3",
+  accent: "#1C6FA8",
+  warn: "#B3261E",
+  good: "#1E7A4C",
+  standard: "#0F6B5C",
+  premium: "#C15A2E",
+  DCC: { deep: "#0F6B5C", tint: "#E4F1EC" },
+  SPA: { deep: "#A6763A", tint: "#F6EEE1" },
+  ROLE: { deep: "#5B3A6B", tint: "#F0E7F3" },
+  EXT: { deep: "#455A64", tint: "#E9ECEE" },
+};
+
+
+/* ---------------------------------------------------------
+   Reference data (indicative defaults — see disclaimer)
+--------------------------------------------------------- */
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const WEEKEND_DAYS = ["Sat", "Sun"];
+const WEEKS = [1, 2, 3, 4, 5];
+
+// Standard-time window on weekdays: 07:00–19:00 (2003 Consultant Contract convention)
+const STANDARD_START_MIN = 7 * 60;
+const STANDARD_END_MIN = 19 * 60;
+
+const ACTIVITY_LIBRARY = {
+  DCC: [
+    "Outpatient clinic",
+    "Operating / theatre list",
+    "Endoscopy list",
+    "Ward round",
+    "MDT meeting",
+    "Post-take / acute take",
+    "On-call availability",
+    "Procedure session",
+    "Clinical admin (results, letters, referrals)",
+    "Other direct clinical care",
+  ],
+  SPA: [
+    "CPD / personal development",
+    "Audit & clinical governance",
+    "Teaching & training",
+    "Research",
+    "Departmental / business meeting",
+    "Appraisal preparation (own)",
+    "Job planning",
+    "Other SPA",
+  ],
+  EXT: ["Royal College work", "National / regional committee", "Other external duty"],
+};
+
+const ROLE_LIBRARY = [
+  { name: "Educational Supervisor", unitPA: 0.25, unitLabel: "per trainee" },
+  { name: "Appraiser", unitPA: 0.25, unitLabel: "per appraisee" },
+  { name: "Clinical / Service Lead", unitPA: 1, unitLabel: "role" },
+  { name: "Clinical Director", unitPA: 2, unitLabel: "role" },
+  { name: "College Tutor", unitPA: 0.5, unitLabel: "role" },
+  { name: "Rota / Job Plan Coordinator", unitPA: 0.5, unitLabel: "role" },
+  { name: "Audit Lead", unitPA: 0.25, unitLabel: "role" },
+  { name: "Clinical Governance Lead", unitPA: 0.5, unitLabel: "role" },
+  { name: "Undergraduate Tutor", unitPA: 0.25, unitLabel: "role" },
+  { name: "Other / custom role", unitPA: 0.25, unitLabel: "role" },
+];
+
+const CATEGORY_META = {
+  DCC: { label: "Direct Clinical Care", ...COLORS.DCC },
+  SPA: { label: "Supporting Professional Activities", ...COLORS.SPA },
+  ROLE: { label: "Additional NHS Responsibilities", ...COLORS.ROLE },
+  EXT: { label: "External Duties", ...COLORS.EXT },
+};
+
+let idCounter = 1;
+const nextId = () => idCounter++;
+
+/* ---------------------------------------------------------
+   Time / PA helpers
+--------------------------------------------------------- */
+const fmt = (n) => (Math.round(n * 100) / 100).toString();
+
+function minutesOf(hhmm) {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+}
+
+// Splits a session into standard-time PA and premium-time PA.
+// Weekday standard window: 07:00–19:00 → 1 PA = 4 hrs.
+// Everything else (before 07:00 / after 19:00 on weekdays, all of Sat/Sun, bank holidays) → 1 PA = 3 hrs.
+function calcPA(day, startTime, endTime, isBankHoliday) {
+  const s = minutesOf(startTime);
+  const e = minutesOf(endTime);
+  if (!(e > s)) return { standardMin: 0, premiumMin: 0, standardPA: 0, premiumPA: 0, totalPA: 0, invalid: true };
+
+  const isWeekend = WEEKEND_DAYS.includes(day);
+  if (isWeekend || isBankHoliday) {
+    const premiumMin = e - s;
+    const premiumPA = premiumMin / 60 / 3;
+    return { standardMin: 0, premiumMin, standardPA: 0, premiumPA, totalPA: premiumPA, invalid: false };
+  }
+
+  const overlapStart = Math.max(s, STANDARD_START_MIN);
+  const overlapEnd = Math.min(e, STANDARD_END_MIN);
+  const standardMin = Math.max(0, overlapEnd - overlapStart);
+  const premiumMin = (e - s) - standardMin;
+  const standardPA = standardMin / 60 / 4;
+  const premiumPA = premiumMin / 60 / 3;
+  return { standardMin, premiumMin, standardPA, premiumPA, totalPA: standardPA + premiumPA, invalid: false };
+}
+
+function Segment({ width, color, title }) {
+  return <div title={title} style={{ width: `${width}%`, background: color, height: "100%" }} />;
+}
+
+function slugify(name) {
+  const s = (name || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+  return s || "job-plan";
+}
+
+// On-call PA: one period's duration converted to PA at standard or premium rate,
+// then divided by rota frequency (1 in N) to give an averaged weekly PA contribution.
+function onCallPAPerPeriod(hours, rate) {
+  const rateHours = rate === "premium" ? 3 : 4;
+  return (Number(hours) || 0) / rateHours;
+}
+function onCallWeeklyAvgPA(hours, rate, frequency) {
+  const n = Number(frequency) || 1;
+  return onCallPAPerPeriod(hours, rate) / n;
+}
+
+const ONCALL_PRESETS = {
+  weekday: [
+    { name: "Weeknight on-call (17:00–09:00, 16h)", hours: 16, rate: "premium" },
+    { name: "Weekday daytime extra cover (12h)", hours: 12, rate: "standard" },
+    { name: "Custom weekday pattern", hours: 16, rate: "premium" },
+  ],
+  weekend: [
+    { name: "Saturday on-call (24h)", hours: 24, rate: "premium" },
+    { name: "Sunday on-call (24h)", hours: 24, rate: "premium" },
+    { name: "Full weekend on-call (Fri 17:00–Mon 09:00, 64h)", hours: 64, rate: "premium" },
+    { name: "Custom weekend pattern", hours: 24, rate: "premium" },
+  ],
+};
+const ONCALL_DEFAULT_FREQUENCY = { weekday: 8, weekend: 6 };
+const ONCALL_TYPE_LABEL = { weekday: "Weekday on-call", weekend: "Weekend on-call" };
+
+/* ---------------------------------------------------------
+   Main App
+--------------------------------------------------------- */
+function JobPlanApp() {
+  const [consultantName, setConsultantName] = useState("");
+  const [specialty, setSpecialty] = useState("");
+  const [contractedPAs, setContractedPAs] = useState(10);
+  const [currentWeek, setCurrentWeek] = useState(1);
+
+  // sessions: {id, week, day, category, activityName, startTime, endTime, isBankHoliday, notes}
+  const [sessions, setSessions] = useState([]);
+  const [roles, setRoles] = useState([]); // fixed weekly, applies every week of the cycle
+
+  const [editingSession, setEditingSession] = useState(null); // {day, sessionId|null}
+  const [form, setForm] = useState({
+    category: "DCC",
+    activityName: ACTIVITY_LIBRARY.DCC[0],
+    startTime: "09:00",
+    endTime: "13:00",
+    isBankHoliday: false,
+    notes: "",
+  });
+
+  const [addingRole, setAddingRole] = useState(false);
+  const [roleForm, setRoleForm] = useState({
+    name: ROLE_LIBRARY[0].name,
+    unitPA: ROLE_LIBRARY[0].unitPA,
+    unitLabel: ROLE_LIBRARY[0].unitLabel,
+    qty: 1,
+    notes: "",
+  });
+
+  const [onCalls, setOnCalls] = useState([]); // {id, type, name, hours, rate, frequency, notes}
+  const [addingOnCall, setAddingOnCall] = useState(null); // 'weekday' | 'weekend' | null
+  const [onCallForm, setOnCallForm] = useState({
+    name: ONCALL_PRESETS.weekday[0].name,
+    hours: ONCALL_PRESETS.weekday[0].hours,
+    rate: ONCALL_PRESETS.weekday[0].rate,
+    frequency: ONCALL_DEFAULT_FREQUENCY.weekday,
+    notes: "",
+  });
+
+  const [copyFromWeek, setCopyFromWeek] = useState(null);
+  const [savedMessage, setSavedMessage] = useState("");
+  const fileInputRef = useRef(null);
+
+  /* ---------- save / load ---------- */
+  function exportPlan() {
+    const data = {
+      consultantName,
+      specialty,
+      contractedPAs,
+      sessions,
+      roles,
+      onCalls,
+      savedAt: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `job-plan-${slugify(consultantName)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setSavedMessage(`Saved as job-plan-${slugify(consultantName)}.json`);
+    setTimeout(() => setSavedMessage(""), 3500);
+  }
+
+  function triggerImport() {
+    if (fileInputRef.current) fileInputRef.current.click();
+  }
+
+  function importPlan(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const data = JSON.parse(ev.target.result);
+        setConsultantName(data.consultantName || "");
+        setSpecialty(data.specialty || "");
+        setContractedPAs(data.contractedPAs ?? 10);
+        setSessions((data.sessions || []).map((s) => ({ ...s, id: nextId() })));
+        setRoles((data.roles || []).map((r) => ({ ...r, id: nextId() })));
+        setOnCalls((data.onCalls || []).map((o) => ({ ...o, id: nextId() })));
+        setCurrentWeek(1);
+      } catch (err) {
+        alert("Couldn't read that file — is it a job plan .json export?");
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  }
+
+  /* ---------- derived totals ---------- */
+  const rolesTotal = useMemo(
+    () => roles.reduce((sum, r) => sum + (Number(r.unitPA) || 0) * (Number(r.qty) || 0), 0),
+    [roles]
+  );
+
+  const onCallTotal = useMemo(
+    () => onCalls.reduce((sum, o) => sum + onCallWeeklyAvgPA(o.hours, o.rate, o.frequency), 0),
+    [onCalls]
+  );
+
+  const perWeekTotals = useMemo(() => {
+    const out = {};
+    WEEKS.forEach((w) => {
+      const byCat = { DCC: 0, SPA: 0, EXT: 0 };
+      let standardPA = 0;
+      let premiumPA = 0;
+      sessions
+        .filter((s) => s.week === w)
+        .forEach((s) => {
+          const p = calcPA(s.day, s.startTime, s.endTime, s.isBankHoliday);
+          byCat[s.category] += p.totalPA;
+          standardPA += p.standardPA;
+          premiumPA += p.premiumPA;
+        });
+      byCat.DCC += onCallTotal;
+      premiumPA += onCalls.reduce((sum, o) => sum + (o.rate === "premium" ? onCallWeeklyAvgPA(o.hours, o.rate, o.frequency) : 0), 0);
+      standardPA += onCalls.reduce((sum, o) => sum + (o.rate === "standard" ? onCallWeeklyAvgPA(o.hours, o.rate, o.frequency) : 0), 0);
+      const sessionsTotal = byCat.DCC + byCat.SPA + byCat.EXT;
+      out[w] = {
+        ...byCat,
+        ROLE: rolesTotal,
+        sessionsTotal,
+        grand: sessionsTotal + rolesTotal,
+        standardPA,
+        premiumPA,
+      };
+    });
+    return out;
+  }, [sessions, rolesTotal, onCallTotal, onCalls]);
+
+  const totals = perWeekTotals[currentWeek];
+
+  const avgGrand = useMemo(() => {
+    const sum = WEEKS.reduce((acc, w) => acc + perWeekTotals[w].grand, 0);
+    return sum / WEEKS.length;
+  }, [perWeekTotals]);
+
+  const wte = contractedPAs > 0 ? contractedPAs / 10 : 0;
+  const diff = avgGrand - Number(contractedPAs || 0);
+  const spaBelowMin = totals.SPA < 1;
+
+  /* ---------- day helpers ---------- */
+  const daySessions = (day) =>
+    sessions
+      .filter((s) => s.week === currentWeek && s.day === day)
+      .sort((a, b) => minutesOf(a.startTime) - minutesOf(b.startTime));
+
+  const dayTotal = (day) =>
+    daySessions(day).reduce((sum, s) => sum + calcPA(s.day, s.startTime, s.endTime, s.isBankHoliday).totalPA, 0);
+
+  function openNewSession(day) {
+    setForm({
+      category: "DCC",
+      activityName: ACTIVITY_LIBRARY.DCC[0],
+      startTime: "09:00",
+      endTime: "13:00",
+      isBankHoliday: false,
+      notes: "",
+    });
+    setEditingSession({ day, sessionId: null });
+  }
+
+  function openEditSession(session) {
+    setForm({
+      category: session.category,
+      activityName: session.activityName,
+      startTime: session.startTime,
+      endTime: session.endTime,
+      isBankHoliday: !!session.isBankHoliday,
+      notes: session.notes || "",
+    });
+    setEditingSession({ day: session.day, sessionId: session.id });
+  }
+
+  function saveSession() {
+    if (!editingSession) return;
+    const { day, sessionId } = editingSession;
+    if (sessionId) {
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, ...form } : s)));
+    } else {
+      setSessions((prev) => [...prev, { id: nextId(), week: currentWeek, day, ...form }]);
+    }
+    setEditingSession(null);
+  }
+
+  function deleteSession(id) {
+    setSessions((prev) => prev.filter((s) => s.id !== id));
+    setEditingSession(null);
+  }
+
+  function handleCategoryChange(cat) {
+    setForm((f) => ({ ...f, category: cat, activityName: ACTIVITY_LIBRARY[cat][0] }));
+  }
+
+  function copyWeek(fromWeek) {
+    if (!fromWeek || Number(fromWeek) === currentWeek) return;
+    const src = sessions.filter((s) => s.week === Number(fromWeek));
+    const cloned = src.map((s) => ({ ...s, id: nextId(), week: currentWeek }));
+    setSessions((prev) => [...prev.filter((s) => s.week !== currentWeek), ...cloned]);
+    setCopyFromWeek(null);
+  }
+
+  /* ---------- role helpers ---------- */
+  function handleRoleLibChange(name) {
+    const found = ROLE_LIBRARY.find((r) => r.name === name);
+    setRoleForm((f) => ({
+      ...f,
+      name,
+      unitPA: found ? found.unitPA : f.unitPA,
+      unitLabel: found ? found.unitLabel : f.unitLabel,
+    }));
+  }
+
+  function saveRole() {
+    setRoles((prev) => [
+      ...prev,
+      {
+        id: nextId(),
+        name: roleForm.name,
+        unitPA: Number(roleForm.unitPA),
+        unitLabel: roleForm.unitLabel,
+        qty: Number(roleForm.qty) || 1,
+        notes: roleForm.notes,
+      },
+    ]);
+    setRoleForm({
+      name: ROLE_LIBRARY[0].name,
+      unitPA: ROLE_LIBRARY[0].unitPA,
+      unitLabel: ROLE_LIBRARY[0].unitLabel,
+      qty: 1,
+      notes: "",
+    });
+    setAddingRole(false);
+  }
+
+  function deleteRole(id) {
+    setRoles((prev) => prev.filter((r) => r.id !== id));
+  }
+
+  /* ---------- on-call helpers ---------- */
+  function openAddOnCall(type) {
+    const preset = ONCALL_PRESETS[type][0];
+    setOnCallForm({
+      name: preset.name,
+      hours: preset.hours,
+      rate: preset.rate,
+      frequency: ONCALL_DEFAULT_FREQUENCY[type],
+      notes: "",
+    });
+    setAddingOnCall(type);
+  }
+
+  function handleOnCallPresetChange(name) {
+    const found = ONCALL_PRESETS[addingOnCall].find((p) => p.name === name);
+    setOnCallForm((f) => ({
+      ...f,
+      name,
+      hours: found ? found.hours : f.hours,
+      rate: found ? found.rate : f.rate,
+    }));
+  }
+
+  function saveOnCall() {
+    setOnCalls((prev) => [
+      ...prev,
+      {
+        id: nextId(),
+        type: addingOnCall,
+        name: onCallForm.name,
+        hours: Number(onCallForm.hours),
+        rate: onCallForm.rate,
+        frequency: Number(onCallForm.frequency) || 1,
+        notes: onCallForm.notes,
+      },
+    ]);
+    setAddingOnCall(null);
+  }
+
+  function deleteOnCall(id) {
+    setOnCalls((prev) => prev.filter((o) => o.id !== id));
+  }
+
+  /* ---------- meters ---------- */
+  const meterMax = Math.max(contractedPAs || 0, totals.grand, 10);
+  const meterSegments = [
+    { key: "DCC", value: totals.DCC },
+    { key: "SPA", value: totals.SPA },
+    { key: "ROLE", value: totals.ROLE },
+    { key: "EXT", value: totals.EXT },
+  ].filter((s) => s.value > 0);
+
+  const cycleMax = Math.max(...WEEKS.map((w) => perWeekTotals[w].grand), contractedPAs || 0, 10);
+
+  const liveCalc = calcPA(editingSession ? editingSession.day : "Mon", form.startTime, form.endTime, form.isBankHoliday);
+
+  return (
+    <div style={{ fontFamily: "Inter, sans-serif", background: COLORS.paper, color: COLORS.ink, minHeight: "100%" }}>
+      <style>{`
+        .jp-select, .jp-input {
+          font-family: 'Inter', sans-serif;
+          border: 1px solid ${COLORS.line};
+          border-radius: 6px;
+          padding: 6px 8px;
+          font-size: 13px;
+          background: white;
+          color: ${COLORS.ink};
+        }
+        .jp-btn {
+          font-family: 'Inter', sans-serif;
+          border: none;
+          border-radius: 6px;
+          padding: 7px 14px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .jp-btn-primary { background: ${COLORS.navy}; color: white; }
+        .jp-btn-primary:hover { background: #0e3b5e; }
+        .jp-btn-ghost { background: transparent; color: ${COLORS.navy}; border: 1px solid ${COLORS.line}; }
+        .jp-btn-ghost:hover { background: #eef1f4; }
+        .jp-btn-danger { background: transparent; color: ${COLORS.warn}; border: 1px solid #ecc; }
+        .jp-block:hover { filter: brightness(0.96); cursor: pointer; }
+        .jp-day-add { opacity: 0.5; transition: opacity .15s; }
+        .jp-day-col:hover .jp-day-add { opacity: 1; }
+        .jp-week-tab { border: 1px solid ${COLORS.line}; background: white; color: ${COLORS.ink}; padding: 8px 14px; border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: 'Space Grotesk', sans-serif; }
+        .jp-week-tab.active { background: ${COLORS.navy}; color: white; border-color: ${COLORS.navy}; }
+        .jp-check { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: ${COLORS.ink}; }
+        @media print {
+          .no-print { display: none !important; }
+          body { background: white; }
+        }
+      `}</style>
+
+      {/* Header */}
+      <div style={{ background: COLORS.navy, color: "white", padding: "22px 28px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", flexWrap: "wrap", gap: 16 }}>
+          <div>
+            <div style={{ fontFamily: "Space Grotesk, sans-serif", fontSize: 22, fontWeight: 700, letterSpacing: 0.2 }}>
+              Job Plan
+            </div>
+            <div style={{ fontSize: 12.5, opacity: 0.75, marginTop: 2 }}>
+              Consultant &amp; SAS doctor job planning — 5-week cycle, standard &amp; premium time
+            </div>
+          </div>
+          <div className="no-print" style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            {savedMessage && <span style={{ fontSize: 12, opacity: 0.85 }}>{savedMessage}</span>}
+            <button className="jp-btn jp-btn-ghost" style={{ background: "white" }} onClick={triggerImport}>
+              Load
+            </button>
+            <button className="jp-btn jp-btn-ghost" style={{ background: "white" }} onClick={exportPlan}>
+              Save
+            </button>
+            <button className="jp-btn jp-btn-ghost" style={{ background: "white" }} onClick={() => window.print()}>
+              Print / export
+            </button>
+            <input ref={fileInputRef} type="file" accept="application/json" onChange={importPlan} style={{ display: "none" }} />
+          </div>
+        </div>
+      </div>
+
+      <div style={{ maxWidth: 1220, margin: "0 auto", padding: "24px 28px 60px" }}>
+        {/* Identity row */}
+        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 20 }}>
+          <LabeledInput label="Name" value={consultantName} onChange={setConsultantName} placeholder="Dr J. Smith" />
+          <LabeledInput label="Specialty" value={specialty} onChange={setSpecialty} placeholder="e.g. Gastroenterology" />
+          <LabeledInput
+            label="Contracted PAs / week"
+            value={contractedPAs}
+            onChange={(v) => setContractedPAs(v === "" ? "" : Number(v))}
+            type="number"
+            width={140}
+          />
+          <div style={{ display: "flex", flexDirection: "column", justifyContent: "flex-end", fontSize: 12.5, color: "#5b6672", paddingBottom: 6 }}>
+            WTE: <strong style={{ color: COLORS.ink }}>{fmt(wte)}</strong> &nbsp;· Standard 07:00–19:00 (4 hrs/PA) · Premium outside this window, weekends &amp; bank holidays (3 hrs/PA)
+          </div>
+        </div>
+
+        {/* Week tabs */}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14, flexWrap: "wrap" }} className="no-print">
+          {WEEKS.map((w) => (
+            <button key={w} className={`jp-week-tab ${currentWeek === w ? "active" : ""}`} onClick={() => setCurrentWeek(w)}>
+              Week {w}
+              <span style={{ fontFamily: "IBM Plex Mono, monospace", fontWeight: 500, opacity: 0.8, marginLeft: 6, fontSize: 11.5 }}>
+                {fmt(perWeekTotals[w].grand)} PA
+              </span>
+            </button>
+          ))}
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: 10 }}>
+            <select className="jp-select" value={copyFromWeek || ""} onChange={(e) => setCopyFromWeek(e.target.value)}>
+              <option value="">Copy from week…</option>
+              {WEEKS.filter((w) => w !== currentWeek).map((w) => (
+                <option key={w} value={w}>Week {w}</option>
+              ))}
+            </select>
+            <button className="jp-btn jp-btn-ghost" onClick={() => copyWeek(copyFromWeek)} disabled={!copyFromWeek}>
+              Copy into Week {currentWeek}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 300px", gap: 22, alignItems: "start" }}>
+          {/* Left column: agenda + roles */}
+          <div>
+            <SectionTitle>Week {currentWeek} timetable</SectionTitle>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 10 }}>
+              {DAYS.map((day) => (
+                <div
+                  key={day}
+                  className="jp-day-col"
+                  style={{
+                    background: COLORS.card,
+                    border: `1px solid ${COLORS.line}`,
+                    borderRadius: 10,
+                    padding: 8,
+                    minHeight: 160,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: "2px 2px 4px", borderBottom: `1px solid ${COLORS.line}`, background: WEEKEND_DAYS.includes(day) ? "#F7F0E8" : "transparent" }}>
+                    <span style={{ fontFamily: "Space Grotesk, sans-serif", fontWeight: 600, fontSize: 12.5 }}>{day}</span>
+                    <span style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 10.5, color: "#8a95a1" }}>{fmt(dayTotal(day))}</span>
+                  </div>
+
+                  {daySessions(day).map((s) => {
+                    const p = calcPA(s.day, s.startTime, s.endTime, s.isBankHoliday);
+                    return (
+                      <div
+                        key={s.id}
+                        className="jp-block"
+                        onClick={() => openEditSession(s)}
+                        style={{
+                          background: CATEGORY_META[s.category].tint,
+                          borderLeft: `3px solid ${CATEGORY_META[s.category].deep}`,
+                          borderRadius: 4,
+                          padding: "5px 6px",
+                          fontSize: 11,
+                          lineHeight: 1.3,
+                        }}
+                      >
+                        <div style={{ fontWeight: 600, color: CATEGORY_META[s.category].deep }}>{s.activityName}</div>
+                        <div style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 10.5, color: "#5b6672" }}>
+                          {s.startTime}–{s.endTime}
+                        </div>
+                        {p.invalid ? (
+                          <div style={{ color: COLORS.warn, fontSize: 10.5 }}>invalid time</div>
+                        ) : (
+                          <>
+                            <div style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 10.5, fontWeight: 600 }}>{fmt(p.totalPA)} PA</div>
+                            <div style={{ display: "flex", height: 3, borderRadius: 2, overflow: "hidden", marginTop: 3 }}>
+                              {p.standardPA > 0 && <div style={{ width: `${(p.standardPA / p.totalPA) * 100}%`, background: COLORS.standard }} />}
+                              {p.premiumPA > 0 && <div style={{ width: `${(p.premiumPA / p.totalPA) * 100}%`, background: COLORS.premium }} />}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  <button
+                    className="jp-day-add no-print"
+                    onClick={() => openNewSession(day)}
+                    style={{
+                      border: `1px dashed ${COLORS.line}`,
+                      background: "transparent",
+                      borderRadius: 4,
+                      fontSize: 13,
+                      color: "#8a95a1",
+                      padding: "4px 0",
+                      cursor: "pointer",
+                      marginTop: "auto",
+                    }}
+                  >
+                    + Add
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {/* Inline editor */}
+            {editingSession && (
+              <div style={{ marginTop: 14, background: COLORS.card, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 16 }} className="no-print">
+                <div style={{ fontSize: 12.5, color: "#5b6672", marginBottom: 10 }}>
+                  Editing Week {currentWeek} · <strong>{editingSession.day}</strong>
+                </div>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+                  <Field label="Category">
+                    <select className="jp-select" value={form.category} onChange={(e) => handleCategoryChange(e.target.value)}>
+                      <option value="DCC">Direct Clinical Care</option>
+                      <option value="SPA">Supporting Professional Activity</option>
+                      <option value="EXT">External Duty</option>
+                    </select>
+                  </Field>
+                  <Field label="Activity">
+                    <select className="jp-select" value={form.activityName} onChange={(e) => setForm((f) => ({ ...f, activityName: e.target.value }))} style={{ minWidth: 200 }}>
+                      {ACTIVITY_LIBRARY[form.category].map((a) => (
+                        <option key={a} value={a}>{a}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Start time">
+                    <input className="jp-input" type="time" value={form.startTime} onChange={(e) => setForm((f) => ({ ...f, startTime: e.target.value }))} />
+                  </Field>
+                  <Field label="Finish time">
+                    <input className="jp-input" type="time" value={form.endTime} onChange={(e) => setForm((f) => ({ ...f, endTime: e.target.value }))} />
+                  </Field>
+                  <label className="jp-check">
+                    <input type="checkbox" checked={form.isBankHoliday} onChange={(e) => setForm((f) => ({ ...f, isBankHoliday: e.target.checked }))} />
+                    Bank holiday (all premium)
+                  </label>
+                  <Field label="Notes (optional)">
+                    <input className="jp-input" style={{ width: 180 }} value={form.notes} onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))} />
+                  </Field>
+                </div>
+
+                {/* live PA breakdown */}
+                <div style={{ marginTop: 12, fontSize: 12.5 }}>
+                  {liveCalc.invalid ? (
+                    <span style={{ color: COLORS.warn }}>Finish time must be after start time.</span>
+                  ) : (
+                    <span>
+                      <strong style={{ fontFamily: "IBM Plex Mono, monospace" }}>{fmt(liveCalc.totalPA)} PA</strong>
+                      {" "}— <span style={{ color: COLORS.standard }}>{fmt(liveCalc.standardPA)} standard</span>
+                      {liveCalc.premiumPA > 0 && <> + <span style={{ color: COLORS.premium }}>{fmt(liveCalc.premiumPA)} premium</span></>}
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ marginTop: 12, display: "flex", gap: 10 }}>
+                  <button className="jp-btn jp-btn-primary" onClick={saveSession} disabled={liveCalc.invalid}>Save</button>
+                  {editingSession.sessionId && (
+                    <button className="jp-btn jp-btn-danger" onClick={() => deleteSession(editingSession.sessionId)}>Delete</button>
+                  )}
+                  <button className="jp-btn jp-btn-ghost" onClick={() => setEditingSession(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+
+            {/* Roles section */}
+            <div style={{ marginTop: 30 }}>
+              <SectionTitle>Additional NHS responsibilities</SectionTitle>
+              <div style={{ fontSize: 11.5, color: "#8a95a1", marginTop: -4, marginBottom: 8 }}>
+                Applied every week of the 5-week cycle — these roles don't rotate and aren't time-of-day dependent.
+              </div>
+              <div style={{ background: COLORS.card, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 4 }}>
+                {roles.length === 0 && !addingRole && (
+                  <div style={{ padding: 18, fontSize: 13, color: "#5b6672" }}>
+                    No roles added yet — e.g. Educational Supervisor, Appraiser, Clinical Lead.
+                  </div>
+                )}
+                {roles.map((r) => (
+                  <div key={r.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px", borderBottom: `1px solid ${COLORS.line}` }}>
+                    <div>
+                      <span style={{ fontWeight: 600, color: CATEGORY_META.ROLE.deep }}>{r.name}</span>
+                      <span style={{ fontSize: 12, color: "#5b6672", marginLeft: 8 }}>
+                        {r.qty} × {fmt(r.unitPA)} PA ({r.unitLabel}){r.notes ? ` — ${r.notes}` : ""}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                      <span style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 13, fontWeight: 600 }}>{fmt(r.unitPA * r.qty)} PA</span>
+                      <button className="no-print" onClick={() => deleteRole(r.id)} style={{ background: "none", border: "none", color: COLORS.warn, cursor: "pointer", fontSize: 12 }}>Remove</button>
+                    </div>
+                  </div>
+                ))}
+
+                {addingRole ? (
+                  <div style={{ padding: 14 }} className="no-print">
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+                      <Field label="Role">
+                        <select className="jp-select" value={roleForm.name} onChange={(e) => handleRoleLibChange(e.target.value)} style={{ minWidth: 200 }}>
+                          {ROLE_LIBRARY.map((r) => (
+                            <option key={r.name} value={r.name}>{r.name}</option>
+                          ))}
+                        </select>
+                      </Field>
+                      <Field label={roleForm.unitLabel === "role" ? "Count" : `Quantity (${roleForm.unitLabel})`}>
+                        <input className="jp-input" type="number" min="1" step="1" style={{ width: 80 }} value={roleForm.qty} onChange={(e) => setRoleForm((f) => ({ ...f, qty: e.target.value }))} />
+                      </Field>
+                      <Field label="PA per unit">
+                        <input className="jp-input" type="number" step="0.05" style={{ width: 90 }} value={roleForm.unitPA} onChange={(e) => setRoleForm((f) => ({ ...f, unitPA: e.target.value }))} />
+                      </Field>
+                      <Field label="Notes (optional)">
+                        <input className="jp-input" style={{ width: 200 }} value={roleForm.notes} onChange={(e) => setRoleForm((f) => ({ ...f, notes: e.target.value }))} />
+                      </Field>
+                      <button className="jp-btn jp-btn-primary" onClick={saveRole}>Add role</button>
+                      <button className="jp-btn jp-btn-ghost" onClick={() => setAddingRole(false)}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ padding: 12 }} className="no-print">
+                    <button className="jp-btn jp-btn-ghost" onClick={() => setAddingRole(true)}>+ Add role</button>
+                  </div>
+                )}
+              </div>
+              <div style={{ fontSize: 11.5, color: "#8a95a1", marginTop: 8, lineHeight: 1.5 }}>
+                PA values are calculated automatically from start/finish time (standard = 4 hrs/PA within 07:00–19:00 on
+                weekdays; premium = 3 hrs/PA outside that window, on weekends, or when marked as a bank holiday). Role
+                allocations remain indicative starting points — agree final figures with your Clinical/Service Lead per
+                local job planning policy.
+              </div>
+            </div>
+
+            {/* On-call commitment section */}
+            <div style={{ marginTop: 30 }}>
+              <SectionTitle>On-call commitment</SectionTitle>
+              <div style={{ fontSize: 11.5, color: "#8a95a1", marginTop: -4, marginBottom: 8 }}>
+                Weekday and weekend on-call are tracked separately since their rota frequency (1 in N) often differs.
+                Each averages into Direct Clinical Care across every week of the cycle.
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+                {["weekday", "weekend"].map((type) => (
+                  <div key={type}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, color: COLORS.navy, marginBottom: 6 }}>
+                      {ONCALL_TYPE_LABEL[type]}
+                    </div>
+                    <div style={{ background: COLORS.card, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 4 }}>
+                      {onCalls.filter((o) => o.type === type).length === 0 && addingOnCall !== type && (
+                        <div style={{ padding: 16, fontSize: 12.5, color: "#5b6672" }}>None added yet.</div>
+                      )}
+                      {onCalls.filter((o) => o.type === type).map((o) => {
+                        const perPeriod = onCallPAPerPeriod(o.hours, o.rate);
+                        const weekly = onCallWeeklyAvgPA(o.hours, o.rate, o.frequency);
+                        return (
+                          <div key={o.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "9px 12px", borderBottom: `1px solid ${COLORS.line}` }}>
+                            <div>
+                              <div style={{ fontWeight: 600, color: CATEGORY_META.DCC.deep, fontSize: 12.5 }}>{o.name}</div>
+                              <div style={{ fontSize: 11.5, color: "#5b6672" }}>
+                                {o.hours}h @ {o.rate} · 1 in {o.frequency} · {fmt(perPeriod)} PA/period{o.notes ? ` — ${o.notes}` : ""}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                              <span style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 12.5, fontWeight: 600 }}>{fmt(weekly)}/wk</span>
+                              <button className="no-print" onClick={() => deleteOnCall(o.id)} style={{ background: "none", border: "none", color: COLORS.warn, cursor: "pointer", fontSize: 11.5 }}>Remove</button>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {addingOnCall === type ? (
+                        <div style={{ padding: 12 }} className="no-print">
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <Field label="Pattern">
+                              <select className="jp-select" value={onCallForm.name} onChange={(e) => handleOnCallPresetChange(e.target.value)}>
+                                {ONCALL_PRESETS[type].map((p) => (
+                                  <option key={p.name} value={p.name}>{p.name}</option>
+                                ))}
+                              </select>
+                            </Field>
+                            <div style={{ display: "flex", gap: 8 }}>
+                              <Field label="Hours / period">
+                                <input className="jp-input" type="number" min="1" step="1" style={{ width: 80 }} value={onCallForm.hours} onChange={(e) => setOnCallForm((f) => ({ ...f, hours: e.target.value }))} />
+                              </Field>
+                              <Field label="Rate">
+                                <select className="jp-select" value={onCallForm.rate} onChange={(e) => setOnCallForm((f) => ({ ...f, rate: e.target.value }))}>
+                                  <option value="premium">Premium (3h/PA)</option>
+                                  <option value="standard">Standard (4h/PA)</option>
+                                </select>
+                              </Field>
+                              <Field label="Frequency">
+                                <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 13 }}>
+                                  1 in
+                                  <input className="jp-input" type="number" min="1" step="1" style={{ width: 55 }} value={onCallForm.frequency} onChange={(e) => setOnCallForm((f) => ({ ...f, frequency: e.target.value }))} />
+                                </div>
+                              </Field>
+                            </div>
+                            <Field label="Notes (optional)">
+                              <input className="jp-input" value={onCallForm.notes} onChange={(e) => setOnCallForm((f) => ({ ...f, notes: e.target.value }))} />
+                            </Field>
+                          </div>
+                          <div style={{ marginTop: 10, fontSize: 12 }}>
+                            <strong style={{ fontFamily: "IBM Plex Mono, monospace" }}>
+                              {fmt(onCallPAPerPeriod(onCallForm.hours, onCallForm.rate))} PA
+                            </strong>{" "}
+                            per period ÷ 1 in {onCallForm.frequency || 1} ={" "}
+                            <strong style={{ fontFamily: "IBM Plex Mono, monospace", color: COLORS.premium }}>
+                              {fmt(onCallWeeklyAvgPA(onCallForm.hours, onCallForm.rate, onCallForm.frequency))} PA/wk avg
+                            </strong>
+                          </div>
+                          <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+                            <button className="jp-btn jp-btn-primary" onClick={saveOnCall}>Add</button>
+                            <button className="jp-btn jp-btn-ghost" onClick={() => setAddingOnCall(null)}>Cancel</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ padding: 10 }} className="no-print">
+                          <button className="jp-btn jp-btn-ghost" onClick={() => openAddOnCall(type)}>
+                            + Add {type} on-call
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Right column: summary */}
+          <div style={{ position: "sticky", top: 16 }}>
+            <SectionTitle>Week {currentWeek} summary</SectionTitle>
+            <div style={{ background: COLORS.card, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                <span style={{ fontSize: 12.5, color: "#5b6672" }}>Total this week</span>
+                <span style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 22, fontWeight: 600 }}>{fmt(totals.grand)}</span>
+              </div>
+              <div style={{ fontSize: 11.5, color: "#8a95a1", marginBottom: 12 }}>
+                of {fmt(Number(contractedPAs || 0))} contracted PAs
+              </div>
+
+              <div style={{ height: 14, borderRadius: 7, background: "#eef1f4", overflow: "hidden", display: "flex", border: `1px solid ${COLORS.line}` }}>
+                {meterSegments.map((s) => (
+                  <Segment key={s.key} width={(s.value / meterMax) * 100} color={CATEGORY_META[s.key].deep} title={`${CATEGORY_META[s.key].label}: ${fmt(s.value)} PA`} />
+                ))}
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5, color: "#8a95a1", marginTop: 4 }}>
+                <span>0</span>
+                <span>{fmt(meterMax)} PA</span>
+              </div>
+
+              {spaBelowMin && (
+                <div style={{ marginTop: 12, fontSize: 12.5, color: COLORS.warn, background: "#fbeceb", borderRadius: 6, padding: "8px 10px" }}>
+                  SPA time ({fmt(totals.SPA)} PA) is below the typical minimum of 1 PA/week.
+                </div>
+              )}
+
+              <div style={{ marginTop: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                {["DCC", "SPA", "ROLE", "EXT"].map((cat) => (
+                  <CategoryRow key={cat} cat={cat} value={totals[cat]} max={meterMax} />
+                ))}
+              </div>
+
+              <div style={{ marginTop: 16, paddingTop: 14, borderTop: `1px solid ${COLORS.line}` }}>
+                <div style={{ fontSize: 11.5, color: "#5b6672", marginBottom: 6 }}>Standard vs premium (this week)</div>
+                <div style={{ height: 10, borderRadius: 5, background: "#eef1f4", overflow: "hidden", display: "flex" }}>
+                  {totals.standardPA > 0 && <Segment width={(totals.standardPA / (totals.standardPA + totals.premiumPA || 1)) * 100} color={COLORS.standard} title={`Standard: ${fmt(totals.standardPA)} PA`} />}
+                  {totals.premiumPA > 0 && <Segment width={(totals.premiumPA / (totals.standardPA + totals.premiumPA || 1)) * 100} color={COLORS.premium} title={`Premium: ${fmt(totals.premiumPA)} PA`} />}
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 5 }}>
+                  <span style={{ color: COLORS.standard }}>● Standard {fmt(totals.standardPA)}</span>
+                  <span style={{ color: COLORS.premium }}>● Premium {fmt(totals.premiumPA)}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* 5-week cycle overview */}
+            <div style={{ marginTop: 14, background: COLORS.card, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+                <span style={{ fontSize: 12.5, color: "#5b6672" }}>5-week average</span>
+                <span style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 18, fontWeight: 600 }}>{fmt(avgGrand)} PA</span>
+              </div>
+              <div style={{ display: "flex", gap: 6, alignItems: "flex-end", height: 60 }}>
+                {WEEKS.map((w) => {
+                  const h = cycleMax > 0 ? (perWeekTotals[w].grand / cycleMax) * 100 : 0;
+                  return (
+                    <div key={w} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+                      <div style={{ width: "100%", height: 44, display: "flex", alignItems: "flex-end", background: "#eef1f4", borderRadius: 3, overflow: "hidden" }}>
+                        <div
+                          onClick={() => setCurrentWeek(w)}
+                          title={`Week ${w}: ${fmt(perWeekTotals[w].grand)} PA`}
+                          style={{ width: "100%", height: `${h}%`, background: w === currentWeek ? COLORS.navy : COLORS.accent, opacity: w === currentWeek ? 1 : 0.55, cursor: "pointer" }}
+                        />
+                      </div>
+                      <span style={{ fontSize: 10.5, color: w === currentWeek ? COLORS.navy : "#8a95a1", fontWeight: w === currentWeek ? 700 : 500 }}>W{w}</span>
+                    </div>
+                  );
+                })}
+              </div>
+              {diff !== 0 && !isNaN(diff) && (
+                <div style={{ marginTop: 12, fontSize: 12.5, color: diff > 0 ? COLORS.warn : COLORS.accent, background: diff > 0 ? "#fbeceb" : "#eaf2f8", borderRadius: 6, padding: "8px 10px" }}>
+                  {diff > 0
+                    ? `Cycle average is over-allocated by ${fmt(diff)} PA versus contract.`
+                    : `${fmt(Math.abs(diff))} PA remaining, on average, to reach contracted total.`}
+                </div>
+              )}
+            </div>
+
+            <div style={{ marginTop: 14, background: COLORS.card, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 16, fontSize: 12, color: "#5b6672", lineHeight: 1.6 }}>
+              <strong style={{ color: COLORS.ink }}>Guide (indicative)</strong><br />
+              Standard time: weekdays 07:00–19:00 → 4 hrs = 1 PA<br />
+              Premium time: outside that window, all of Sat/Sun, bank holidays → 3 hrs = 1 PA<br />
+              A session spanning the 19:00 boundary is split automatically.<br />
+              On-call PA = (period hours ÷ rate) ÷ rota frequency, averaged into DCC every week.<br />
+              Full-time = 10 PA/week · Typical SPA range: 1–2.5 PA
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------
+   Presentational bits
+--------------------------------------------------------- */
+function SectionTitle({ children }) {
+  return (
+    <div style={{ fontFamily: "Space Grotesk, sans-serif", fontWeight: 600, fontSize: 15, marginBottom: 10, color: COLORS.navy }}>
+      {children}
+    </div>
+  );
+}
+
+function LabeledInput({ label, value, onChange, placeholder, type = "text", width = 220 }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      <label style={{ fontSize: 11, color: "#5b6672" }}>{label}</label>
+      <input className="jp-input" type={type} value={value} placeholder={placeholder} style={{ width }} onChange={(e) => onChange(e.target.value)} />
+    </div>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      <label style={{ fontSize: 10.5, color: "#8a95a1" }}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+function CategoryRow({ cat, value, max }) {
+  const meta = CATEGORY_META[cat];
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 3 }}>
+        <span style={{ color: "#5b6672" }}>{meta.label}</span>
+        <span style={{ fontFamily: "IBM Plex Mono, monospace", fontWeight: 600 }}>{fmt(value)}</span>
+      </div>
+      <div style={{ height: 6, borderRadius: 3, background: "#eef1f4", overflow: "hidden" }}>
+        <div style={{ width: `${max > 0 ? (value / max) * 100 : 0}%`, height: "100%", background: meta.deep }} />
+      </div>
+    </div>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<JobPlanApp />);
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch((err) => console.warn("SW registration failed:", err));
+  });
+}
+</script>
+</body>
+</html>
